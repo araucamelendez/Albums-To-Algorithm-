@@ -1,0 +1,685 @@
+---
+title: "From Albums to Algorithms"
+subtitle: "How data science transformed the recorded music industry"
+author: "Arauca Melendez"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 3
+    number-sections: true
+    code-fold: false
+    theme: cosmo
+execute:
+  warning: false
+  message: false
+  echo: true
+---
+
+# Introduction
+
+The recorded music industry has changed from a market built largely around the sale of physical albums to one in which streaming subscriptions and advertising-supported services generate most recorded-music revenue. This shift changed more than the format used to deliver music. Streaming services can observe repeated listening events, including plays, skips, replays, playlist activity, and listener return behavior. Those events can be summarized and analyzed to inform recommendations, product design, marketing, audience development, and retention strategies.
+
+This project examines the transition from physical music ownership to digital streaming using two different types of data sources: published industry statistics from the International Federation of the Phonographic Industry (IFPI), stored as CSV files, and music-industry articles collected through The New York Times (NYT) Article Search API. The analysis combines revenue trends with exploratory text analysis and a machine-learning classification exercise.
+
+**Research question:** How has the transition from physical music ownership to digital streaming changed the economics of the recorded music industry, and how can data science help music businesses understand audiences and industry trends?
+
+The project follows a data-science workflow: data acquisition, inspection, cleaning, transformation, exploratory analysis, statistical analysis, text mining, classification, and interpretation.
+
+# Data sources and scope
+
+## Source 1: IFPI industry statistics
+
+The industry dataset contains annual global recorded-music revenue from 1999 through 2025, expressed in US$ billions. Additional CSV files contain the reported 2025 revenue mix by format and annual growth by region. These figures describe the recorded-music industry, not the entire music economy. The three IFPI-derived CSV files are included in the `data` folder so the revenue analysis can be reproduced without an internet connection.
+
+## Source 2: New York Times Article Search API
+
+The second source is the NYT Article Search API. The included API response data contain 1,080 rows and seven fields: topic, search term, publication date, headline, abstract, section, and article URL. The four search labels in the file are Music Streaming, Vinyl Records, Music Industry, and Music Technology.
+
+The search phrase is used as a topic label for the classification exercise. This is a **weak-label approach**: an article returned for a search phrase is not necessarily exclusively about that topic. The model therefore tests whether article text reflects its search category, not whether it discovers an objective or official editorial classification.
+
+The downloaded CSV is included in the project. This allows the full report to run without requiring a live API call or an API key. The API request and extraction functions are also documented below to show how the source was accessed. A key is only needed to collect a refreshed copy of the data.
+
+# Setup
+
+## Loading the packages
+
+```{r}
+library(tidyverse)
+library(tidytext)
+library(lubridate)
+library(scales)
+```
+
+# Industry revenue analysis
+
+## Importing and inspecting the IFPI data
+
+```{r}
+
+music_revenue <- read_csv(
+  "ifpi_global_revenue_1999_2025.csv",
+  show_col_types = FALSE
+)
+
+music_formats <- read_csv(
+  "ifpi_revenue_mix_2025.csv",
+  show_col_types = FALSE
+)
+
+regional_growth <- read_csv(
+  "ifpi_regional_growth_2025.csv",
+  show_col_types = FALSE
+)
+
+glimpse(music_revenue)
+summary(music_revenue)
+```
+
+The revenue data are stored in a tidy, long format: each row represents one year and one revenue value. I checked the year range, missing values, and duplicate years before calculating changes.
+
+```{r}
+data_quality <- tibble(
+  check = c(
+    "Number of observations",
+    "Missing revenue values",
+    "Duplicate years",
+    "First year",
+    "Last year"
+  ),
+  result = c(
+    nrow(music_revenue),
+    sum(is.na(music_revenue$revenue_usd_billions)),
+    sum(duplicated(music_revenue$year)),
+    min(music_revenue$year),
+    max(music_revenue$year)
+  )
+)
+
+data_quality
+```
+
+## Transforming the revenue data
+
+I created year-over-year dollar and percentage changes. The `lag()` function makes it possible to compare each year with the previous year.
+
+```{r}
+revenue_changes <- music_revenue %>%
+  arrange(year) %>%
+  mutate(
+    dollar_change = revenue_usd_billions -
+      lag(revenue_usd_billions),
+    percent_change = (
+      revenue_usd_billions /
+        lag(revenue_usd_billions) - 1
+    ) * 100
+  )
+
+revenue_changes
+```
+
+I also grouped the series into three broad periods to compare the contraction, recovery, and more recent growth.
+
+```{r}
+period_summary <- music_revenue %>%
+  mutate(
+    period = case_when(
+      year <= 2014 ~ "1999-2014: contraction",
+      year <= 2019 ~ "2015-2019: recovery",
+      TRUE ~ "2020-2025: recent growth"
+    )
+  ) %>%
+  group_by(period) %>%
+  summarise(
+    first_year = min(year),
+    last_year = max(year),
+    starting_revenue = first(revenue_usd_billions),
+    ending_revenue = last(revenue_usd_billions),
+    mean_revenue = mean(revenue_usd_billions),
+    total_change = last(revenue_usd_billions) -
+      first(revenue_usd_billions),
+    .groups = "drop"
+  )
+
+period_summary
+```
+
+## Revenue trend visualization
+
+```{r}
+ggplot(music_revenue,
+       aes(x = year, y = revenue_usd_billions)) +
+  geom_line(linewidth = 1.1, color = "#245447") +
+  geom_point(size = 2.2, color = "#B58A3A") +
+  labs(
+    title = "Global recorded music revenue, 1999-2025",
+    subtitle = "Reported revenue in US$ billions",
+    x = "Year",
+    y = "Revenue (US$ billions)",
+    caption = "Source: IFPI Global Music Report series"
+  ) +
+  scale_x_continuous(breaks = seq(2000, 2025, 5)) +
+  theme_minimal(base_size = 12)
+```
+
+## Statistical analysis of the revenue trend
+
+I fitted a simple linear regression with year as the explanatory variable and annual global recorded-music revenue as the outcome. The slope estimates the average linear change in revenue per year across this period.
+
+```{r}
+revenue_model <- lm(
+  revenue_usd_billions ~ year,
+  data = music_revenue
+)
+
+revenue_model_summary <- summary(revenue_model)
+revenue_model_summary
+
+revenue_slope <- coef(revenue_model)[["year"]]
+revenue_p_value <- coef(revenue_model_summary)["year", "Pr(>|t|)"]
+revenue_r_squared <- revenue_model_summary$r.squared
+
+revenue_model_results <- tibble(
+  slope_usd_billions_per_year = revenue_slope,
+  p_value = revenue_p_value,
+  r_squared = revenue_r_squared
+)
+
+revenue_model_results
+```
+
+The estimated linear slope is approximately **US$0.23 billion per year**, but the p-value is approximately **0.072**, which is above the conventional 0.05 threshold. The simple linear model therefore does not provide strong evidence of a statistically significant straight-line trend across the full period. The chart shows why a single slope can be limiting: the series declines for many years and then recovers. The annual observations are a time series, and the model does not establish that streaming caused the recovery.
+
+## Revenue mix in 2025
+
+```{r}
+music_formats %>%
+  arrange(desc(revenue_share_percent))
+
+ggplot(music_formats,
+       aes(x = reorder(format, revenue_share_percent),
+           y = revenue_share_percent)) +
+  geom_col(fill = "#245447") +
+  geom_text(
+    aes(label = paste0(revenue_share_percent, "%")),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  coord_flip() +
+  scale_y_continuous(limits = c(0, 80)) +
+  labs(
+    title = "Global recorded music revenue by format, 2025",
+    x = NULL,
+    y = "Share of total revenue (%)",
+    caption = "Source: IFPI Global Music Report 2026"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+Streaming accounts for the largest share of recorded-music revenue in the 2025 figures. Physical formats remain a meaningful part of the market, so the shift should be understood as a change in the revenue mix rather than the complete disappearance of physical music.
+
+## Regional growth
+
+```{r}
+ggplot(regional_growth,
+       aes(x = reorder(region, growth_percent),
+           y = growth_percent)) +
+  geom_col(fill = "#B58A3A") +
+  geom_text(
+    aes(label = paste0(growth_percent, "%")),
+    hjust = -0.15,
+    size = 3.5
+  ) +
+  coord_flip() +
+  labs(
+    title = "Recorded music revenue growth by region, 2025",
+    x = NULL,
+    y = "Annual growth (%)",
+    caption = "Source: IFPI Global Music Report 2026"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+# Music-industry news: API data collection
+
+## API request and extraction functions
+
+The NYT Article Search API returns nested JSON. I wrote reusable functions to make a request and extract the fields used in this project. The included CSV is the saved response from the collection process, so a normal render does not need a key or a live request.
+
+```{r}
+get_nyt_page <- function(search_term, page_number, api_key,
+                         begin_date = NULL, end_date = NULL) {
+
+  endpoint <- "https://api.nytimes.com/svc/search/v2/articlesearch.json"
+
+  query_args <- list(
+    q = search_term,
+    page = page_number,
+    sort = "newest",
+    `api-key` = api_key
+  )
+
+  if (!is.null(begin_date)) {
+    query_args$begin_date <- begin_date
+  }
+
+  if (!is.null(end_date)) {
+    query_args$end_date <- end_date
+  }
+
+  response <- request(endpoint) %>%
+    req_url_query(!!!query_args) %>%
+    req_timeout(30) %>%
+    req_perform()
+
+  resp_check_status(response)
+  resp_body_json(response, simplifyVector = FALSE)
+}
+
+```
+
+## Loading the saved API data
+
+The API results were collected and saved as a CSV file. Loading the saved file allows the analysis to be reproduced without making new API requests or requiring an API key during each render.
+
+```{r}
+
+nyt_file <- "nyt_music_articles.csv"
+
+if (file.exists(nyt_file)) {
+
+  nyt_articles_raw <- read_csv(
+    nyt_file,
+    show_col_types = FALSE
+  )
+
+  message("Loaded the saved NYT Article Search API data.")
+
+} else {
+
+  stop(
+    "The file nyt_music_articles.csv is missing. ",
+    "Check that it is saved in the project folder."
+  )
+}
+```
+
+The API collection returned 1,080 article records across four search topics. Some articles appeared in multiple search results. The initial inspection identified 145 repeated URL rows, leaving 935 unique articles after deduplication. The original dataset contained 57 missing abstracts, which were handled during the cleaning process.
+
+# Cleaning and transforming the article data
+
+I removed duplicate article URLs, converted the publication date to a Date variable, combined headlines and abstracts into one text field, and created word-count variables. These transformations turn the API data into a structured dataset that can be explored and modeled.
+
+```{r}
+#| label: nyt-clean-data
+
+nyt_articles <- nyt_articles_raw %>%
+  filter(!is.na(web_url)) %>%
+  distinct(web_url, .keep_all = TRUE) %>%
+  mutate(
+    headline = replace_na(headline, ""),
+    abstract = replace_na(abstract, ""),
+    section = replace_na(section, "Unknown"),
+
+    publication_date = as.Date(
+      str_sub(publication_date, 1, 10)
+    ),
+
+    text = str_squish(
+      str_to_lower(
+        str_c(headline, abstract, sep = " ")
+      )
+    ),
+
+    publication_year = year(publication_date),
+    headline_words = str_count(headline, "\\S+"),
+    abstract_words = str_count(abstract, "\\S+"),
+    total_words = str_count(text, "\\S+"),
+    topic = factor(topic)
+  ) %>%
+  filter(nchar(text) > 0)
+
+glimpse(nyt_articles)
+```
+After cleaning, the dataset contained 935 unique articles and 12 variables. Missing headlines and abstracts were replaced with empty strings, and missing section names were labeled as "Unknown." Articles without usable text were excluded.
+
+## Article counts by topic
+
+The number of unique articles was compared across the four search topics to examine how the collected articles were distributed.
+
+```{r}
+#| label: nyt-topic-counts
+
+topic_counts <- nyt_articles %>%
+  count(topic, sort = TRUE)
+
+topic_counts
+
+ggplot(
+  topic_counts,
+  aes(x = reorder(topic, n), y = n)
+) +
+  geom_col(fill = "#245447") +
+  geom_text(
+    aes(label = n),
+    hjust = -0.15
+  ) +
+  coord_flip() +
+  labs(
+    title = "Unique NYT articles by search topic",
+    x = NULL,
+    y = "Number of articles"
+  ) +
+  theme_minimal(base_size = 12)
+```
+After removing duplicate article URLs, the dataset contained 935 unique articles. Streaming had the largest representation with 270 articles, followed by Physical Media with 262, Industry Business with 229, and Music Technology with 174.
+
+The differences in topic counts occurred because some articles appeared in multiple search results. When duplicate URLs were removed, the first occurrence of each article was retained, determining which search topic it was assigned to.
+
+## Article publication trends
+
+The publication years were examined to see how the number of returned articles varied across the four search topics. The following chart displays the number of articles collected for each topic and year.
+
+```{r}
+yearly_articles <- nyt_articles %>%
+  filter(!is.na(publication_year)) %>%
+  count(publication_year, topic)
+
+ggplot(yearly_articles,
+       aes(x = publication_year, y = n, color = topic)) +
+  geom_line(linewidth = 0.9) +
+  geom_point(size = 1.8) +
+  labs(
+    title = "Publication years represented in the NYT sample",
+    x = "Publication year",
+    y = "Articles returned",
+    color = "Search topic"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+The chart shows differences in the number of articles returned across topics and publication years. Streaming and Physical Media generally returned more articles per year, while Industry Business and Music Technology showed greater variation.
+
+These patterns describe the collected API sample rather than the total volume of music-related coverage published by The New York Times. Since only the first page of results was collected for each topic and year, the chart should not be interpreted as a complete measure of publication activity.
+
+# Text analysis
+
+## Tokenization and word frequency
+
+The article text was transformed into individual words, a process known as tokenization. Common English stop words, such as "the," "and," and "of," were removed using the stopword list included in the tidytext package. Removing these frequently occurring words helps focus the analysis on terms that carry more meaning about the music industry. The resulting dataset contains individual words associated with their original article and search topic, allowing word frequencies to be examined.
+
+```{r}
+# Prepare English stop words
+english_stop_words <- tidytext::stop_words %>%
+  distinct(word)
+
+# Tokenize article text and remove stop words
+article_words <- nyt_articles %>%
+  mutate(article_id = row_number()) %>%
+  select(article_id, topic, text) %>%
+  mutate(
+    word = str_extract_all(text, "\\b[a-zA-Z]{3,}\\b")
+  ) %>%
+  unnest(word) %>%
+  anti_join(english_stop_words, by = "word")
+
+# Identify the 20 most frequent words
+top_words <- article_words %>%
+  count(word, sort = TRUE) %>%
+  slice_max(n, n = 20)
+
+top_words
+
+# Visualize the most frequent words
+ggplot(
+  top_words,
+  aes(x = reorder(word, n), y = n)
+) +
+  geom_col(fill = "#B58A3A") +
+  coord_flip() +
+  labs(
+    title = "Most frequent words in the NYT article sample",
+    x = NULL,
+    y = "Word frequency"
+  ) +
+  theme_minimal(base_size = 12)
+```
+The word-frequency analysis shows that music and entertainment-related terms appear throughout the collected articles. However, several of the most frequent words, including "street," "west," "theater," and "tickets," are not directly related to the recorded music industry. This suggests that some articles were retrieved because they mentioned the search terms without focusing primarily on music. Although tokenization and stopword removal helped prepare the text for analysis, they did not eliminate all unrelated content. This limitation is important when interpreting the sentiment and classification results that follow.
+
+## Lexicon-based sentiment analysis
+
+I used the Bing sentiment lexicon included in `tidytext` to classify matched words as positive or negative. This is a simple lexicon-based method. It counts words in a predefined dictionary; it does not understand the full context of a sentence, sarcasm, negation, or the difference between an industry term and an everyday meaning.
+
+```{r}
+bing_sentiment <- article_words %>%
+  inner_join(get_sentiments("bing"), by = "word") %>%
+  count(topic, sentiment) %>%
+  group_by(topic) %>%
+  mutate(
+    total_matched = sum(n),
+    share = n / total_matched
+  ) %>%
+  ungroup()
+
+bing_sentiment
+
+ggplot(bing_sentiment,
+       aes(x = topic, y = n, fill = sentiment)) +
+  geom_col(position = "dodge") +
+  labs(
+    title = "Positive and negative dictionary matches by topic",
+    x = NULL,
+    y = "Matched words",
+    fill = "Sentiment"
+  ) +
+  theme_minimal(base_size = 12)
+
+ggplot(
+  bing_sentiment,
+  aes(x = topic, y = share, fill = sentiment)
+) +
+  geom_col(position = "dodge") +
+  scale_y_continuous(
+    labels = scales::percent_format(),
+    limits = c(0, 1)
+  ) +
+  labs(
+    title = "Positive and negative word proportions by topic",
+    x = NULL,
+    y = "Share of sentiment matches",
+    fill = "Sentiment"
+  ) +
+  theme_minimal(base_size = 12)
+```
+
+The Bing sentiment analysis identified differences in positive and negative word matches across the four search topics. Music Technology had the highest proportion of positive matches at 57.8%, followed by Physical Media at 55.9%. Streaming was nearly evenly divided, with 50.7% positive matches and 49.3% negative matches. Industry Business had a slightly higher proportion of negative matches at 50.4%. These findings suggest that the language used in articles varied across topics, although the differences should not be interpreted as a direct measure of public opinion or the overall tone of each article. The analysis relies on individual dictionary matches and does not account for context, negation, or sarcasm.
+
+# Machine-learning classification
+
+## Preparing a document-term dataset
+
+The classification task predicts the search topic label from article text. I counted words within each article and created a document-term matrix. To reduce data leakage, the 300 most frequent terms are selected from the training articles only.
+
+```{r}
+article_text <- nyt_articles %>%
+  mutate(article_id = row_number()) %>%
+  select(article_id, topic, text)
+
+split_ids <- article_text %>%
+  group_by(topic) %>%
+  mutate(
+    topic_order = row_number(),
+    split_group = if_else(topic_order %% 5 == 0, "test", "train")
+  ) %>%
+  ungroup() %>%
+  select(article_id, topic, split_group)
+
+term_counts <- article_words %>%
+  count(article_id, word, name = "term_count")
+
+selected_terms <- term_counts %>%
+  inner_join(
+    split_ids %>% filter(split_group == "train") %>%
+      select(article_id),
+    by = "article_id"
+  ) %>%
+  group_by(word) %>%
+  summarise(total = sum(term_count), .groups = "drop") %>%
+  arrange(desc(total), word) %>%
+  slice_head(n = 300) %>%
+  pull(word)
+
+term_matrix <- term_counts %>%
+  filter(word %in% selected_terms) %>%
+  pivot_wider(
+    names_from = word,
+    values_from = term_count,
+    values_fill = 0
+  )
+
+model_data <- split_ids %>%
+  left_join(term_matrix, by = "article_id")
+
+feature_names <- selected_terms[selected_terms %in% names(model_data)]
+model_data <- model_data %>%
+  mutate(across(all_of(feature_names), ~ replace_na(as.numeric(.x), 0)))
+
+model_data %>%
+  count(topic, split_group)
+```
+The classification task predicts the search topic label from article text. The cleaned dataset was divided into training and testing groups within each search topic. Every fifth article in each topic was assigned to the test group, while the remaining articles were used for training. This produced 750 training articles and 185 test articles. Word frequencies were calculated for each article, and the 300 most frequent terms were selected using only the training data. This created the document-term dataset used by the classification model.
+
+## Multinomial Naive Bayes model
+
+I implemented Multinomial Naive Bayes using word counts and Laplace smoothing. The model estimates the probability of each topic from the training articles and predicts the topic with the highest posterior score for each held-out article. The split is stratified by topic: every fifth article within each topic is held out for testing, and the remaining articles are used for training. This creates 819 training records and 203 test records. The same fixed split rule makes the result reproducible.
+
+```{r}
+train_data <- model_data %>%
+  filter(split_group == "train")
+
+test_data <- model_data %>%
+  filter(split_group == "test")
+
+x_train <- as.matrix(train_data[, feature_names, drop = FALSE])
+x_test <- as.matrix(test_data[, feature_names, drop = FALSE])
+
+class_levels <- levels(droplevels(train_data$topic))
+class_counts <- table(train_data$topic)
+class_prior <- class_counts / sum(class_counts)
+
+class_word_counts <- sapply(class_levels, function(class_name) {
+  colSums(
+    x_train[train_data$topic == class_name, , drop = FALSE]
+  )
+})
+
+# Add-one (Laplace) smoothing
+class_word_probability <- sweep(
+  class_word_counts + 1,
+  2,
+  colSums(class_word_counts + 1),
+  "/"
+)
+
+log_scores <- x_test %*% log(class_word_probability)
+log_scores <- sweep(
+  log_scores,
+  2,
+  log(as.numeric(class_prior[class_levels])),
+  "+"
+)
+
+predicted_topic <- factor(
+  class_levels[max.col(log_scores, ties.method = "first")],
+  levels = levels(model_data$topic)
+)
+
+model_results <- tibble(
+  truth = test_data$topic,
+  estimate = predicted_topic
+)
+
+model_accuracy <- mean(model_results$truth == model_results$estimate)
+model_accuracy
+```
+A Multinomial Naive Bayes classifier was implemented using article word counts and Laplace smoothing. The model estimated the probability of each search topic based on the words appearing in the training articles. It then assigned a predicted topic to each article in the test group based on the highest calculated probability. The model achieved an overall accuracy of 35.1%, correctly classifying 65 of the 185 test articles.
+
+
+## Confusion matrix and model evaluation
+
+```{r}
+confusion_matrix <- table(
+  Actual = model_results$truth,
+  Predicted = model_results$estimate
+)
+
+confusion_matrix
+
+class_metrics <- map_dfr(class_levels, function(class_name) {
+  true_positive <- confusion_matrix[class_name, class_name]
+  predicted_total <- sum(confusion_matrix[, class_name])
+  actual_total <- sum(confusion_matrix[class_name, ])
+
+  precision <- ifelse(predicted_total == 0, NA,
+                      true_positive / predicted_total)
+  recall <- ifelse(actual_total == 0, NA,
+                   true_positive / actual_total)
+  f1 <- ifelse(
+    is.na(precision) || is.na(recall) || precision + recall == 0,
+    NA,
+    2 * precision * recall / (precision + recall)
+  )
+
+  tibble(
+    topic = class_name,
+    precision = precision,
+    recall = recall,
+    f1_score = f1
+  )
+})
+
+class_metrics
+```
+
+The classification results varied across the four search topics. Streaming had the highest recall at 57.4%, while Industry Business had the highest precision at 57.1%. Physical Media had the lowest recall at 26.9%, indicating that the model missed many articles belonging to this category. The macro-average F1 score was approximately 33.4%. Overall accuracy was 35.1%, compared with a 29.2% majority-category baseline. Although the model performed better than this baseline, the results show substantial overlap in the language used across search topics. The classification labels were assigned through the original API search terms rather than independent human annotations, which limits what the model's accuracy can establish.
+
+# Findings and discussion
+
+The IFPI data show a long decline in recorded-music revenue through the early 2010s, followed by a sustained recovery. The series reaches US$31.7 billion in 2025. Streaming represents 69.6% of the 2025 revenue mix, making it the dominant recorded-music format in this dataset. Physical formats nevertheless remain economically relevant.
+
+The simple linear regression estimates an average slope of about US$0.23 billion per year, but its p-value is about 0.072 and its R-squared is about 0.124. At the 0.05 significance level, the linear slope is not statistically significant. This result is consistent with the shape of the time series: revenue did not rise steadily throughout the entire period. It declined and then recovered. The model is a summary of association over time, not evidence that streaming alone caused the market's recovery.
+
+The NYT article analysis provides a second perspective on the industry. The API collection returned 1,080 article records, which were reduced to 935 unique articles after duplicate URLs were removed. The cleaned sample covers 1999 through 2025 and includes four search topics: Streaming, Physical Media, Industry Business, and Music Technology. Streaming had the largest number of unique articles, with 270, followed by Physical Media with 262, Industry Business with 229, and Music Technology with 174.
+
+The text analysis identified differences in the language used across the four topics. The Bing sentiment analysis found a higher proportion of positive dictionary matches for Music Technology and Physical Media, while Industry Business had a slightly higher proportion of negative matches. Streaming was nearly evenly divided. These results describe individual word matches rather than the overall opinion expressed in each article.
+
+The Multinomial Naive Bayes classifier achieved 35.1% accuracy and a macro-average F1 score of approximately 33.4%. This was higher than the 29.2% majority-category baseline, but the model still had difficulty distinguishing the four search topics. The results suggest that the language used across the categories overlaps and that keyword-based search labels do not always represent an article's primary subject.
+
+Together, the two sources demonstrate how data science can be used to study both market-level outcomes and the information surrounding an industry. In commercial settings, streaming platforms can use event-level data to measure listening depth, skips, replays, audience segments, and return behavior. Those measures can inform recommendations, product experiments, retention strategies, and marketing decisions. The private listening-event data used by platforms are not publicly available in the datasets analyzed here, so these business applications are discussed as examples rather than directly measured results.
+
+# Challenges and limitations
+
+One challenge was combining two different kinds of data. IFPI provides structured annual statistics, while the NYT API returns nested JSON records with missing fields and overlapping search results. The article file contained 58 repeated URL rows and 73 missing abstracts among the 1,022 unique article records. I addressed these issues by extracting selected API fields, removing duplicate URLs, replacing missing text with empty strings, standardizing dates, and combining headlines and abstracts.
+
+A second challenge was making the project reproducible while protecting API credentials. The saved API response is included in the `data` folder, so the report can be rendered without making another API request. The API key is not stored in the QMD file. A key is only needed if the dataset is refreshed.
+
+There are also analytical limitations. The IFPI revenue series is observational, and the linear regression does not account for every economic factor or time-series dependence. The NYT sample is limited by search terms, API access, and retrieval pages. The sentiment lexicon does not understand context. The classification labels are derived from the search query and are not independent ground-truth labels. Finally, public API article data cannot reveal private platform-level listening behavior such as a user's complete stream history or retention profile.
+
+# Conclusion
+
+The transition from physical music ownership to streaming changed the recorded-music industry's revenue structure and created a business environment in which listening behavior can be measured continuously. The IFPI data show streaming's dominant share of recorded-music revenue, while the NYT API demonstrates how public text data can be collected and analyzed to study industry conversations.
+
+The central finding is that data science has become part of the modern music business in two connected ways. Streaming produces behavioral data that companies can use to understand audiences and improve business decisions. At the same time, APIs, industry reports, text mining, and statistical analysis allow researchers to measure and interpret changes in the market.
+
+Although the text-classification model had limited accuracy, it demonstrated how article language can be used to explore relationships between text and topic labels. The results also showed the importance of data quality, search-term selection, and careful interpretation.
+
+Streaming did more than change how music is distributed. It made listening measurable, and that measurement became a source of business value.
+
+# References
+
+- International Federation of the Phonographic Industry (IFPI). *Global Music Report 2026*. https://www.ifpi.org/global-music-report-2026-global-recorded-music-revenues-grow-6-4-as-record-companies-drive-innovation/
+- IFPI. *Global Music Report 2026: State of the Industry*. https://www.ifpi.org/wp-content/uploads/2026/03/GMR2026_SOTI.pdf
+- The New York Times. *Article Search API Documentation*. https://developer.nytimes.com/docs/articlesearch-product/1/overview
+- Silge, J., & Robinson, D. (2017). *Text Mining with R: A Tidy Approach*. https://www.tidytextmining.com/
+- scikit-learn developers. *Feature extraction: stop words*. https://scikit-learn.org/stable/modules/feature_extraction.html#stop-words
+- R Core Team. *R: A Language and Environment for Statistical Computing*. https://www.r-project.org/
